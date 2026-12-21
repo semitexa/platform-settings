@@ -31,7 +31,7 @@ interface PersonalSettingClaimsInterface
      * (SettingsStoreInterface::claim(), for a module's own setting, differs: on
      * an absent setting it writes $next whatever was expected.)
      *
-     * @param mixed $next JSON-serializable, as for setForUser()
+     * @param mixed $next JSON-serializable, as for setForUser(), and not null: that reads as nothing set
      */
     public function claimForUser(string $moduleKey, string $key, mixed $expected, mixed $next, string $userId): bool;
 }

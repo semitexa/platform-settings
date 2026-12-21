@@ -41,6 +41,10 @@ final class PersonalSettingClaims implements PersonalSettingClaimsInterface
             // It would compare and write a table the project does not read, and that nobody clears with the account.
             throw new \LogicException(sprintf('%s keeps the settings, so it needs its own %s: the shipped one writes platform_settings.', $this->settings::class, PersonalSettingClaimsInterface::class));
         }
+        if ($next === null) {
+            // It would read as nothing set, so the next one to expect that would win as well.
+            throw new \InvalidArgumentException('A claim writes a value; null reads as nothing set. removeForUser() clears a setting.');
+        }
         SettingScope::requireUserId($userId);
         SettingScope::validateModuleKey($moduleKey);
         SettingScope::validateKey($key);
@@ -72,9 +76,11 @@ final class PersonalSettingClaims implements PersonalSettingClaimsInterface
                 ? $this->insert($scope, $encoded)
                 : $this->replace($scope, $stored, $encoded);
         } finally {
-            // Lost or won, what this request read before is out of date; and once more if the write is rolled back.
+            // Lost or won, what this request read before is out of date; and once more when a transaction
+            // around this ends either way: a read inside it caches what that transaction still sees.
             $forget = static fn () => (new SettingsReadCache())->forget($scope['tenant_id'], $moduleKey, $key, $userId);
             $forget();
+            $this->orm()->getTransactionManager()->afterCommit($forget);
             $this->orm()->getTransactionManager()->afterRollback($forget, evenIfCommitFailed: true);
         }
     }

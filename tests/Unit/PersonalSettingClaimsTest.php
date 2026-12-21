@@ -149,6 +149,39 @@ final class PersonalSettingClaimsTest extends TestCase
         self::assertSame([], $orm->getQueryAdapter()->execute('SELECT id FROM platform_settings')->rows);
     }
 
+    /** Review, platform-settings#26: null reads as nothing set, so two first writers could both win. */
+    #[Test]
+    public function null_is_no_value_to_claim(): void
+    {
+        [$store, $claims] = self::onSqlite();
+        $refused = null;
+        try {
+            $claims->claimForUser('os', 'theme', null, null, 'ann');
+        } catch (\InvalidArgumentException $e) {
+            $refused = $e->getMessage();
+        }
+
+        self::assertSame(['A claim writes a value; null reads as nothing set. removeForUser() clears a setting.', false], [$refused, $store->hasForUser('os', 'theme', 'ann')]);
+    }
+
+    /** Review, platform-settings#26: what a transaction reads after a lost claim may be its old snapshot. */
+    #[Test]
+    public function what_was_read_in_a_transaction_after_a_claim_is_read_again_once_it_commits(): void
+    {
+        [$store, $claims, $orm] = self::onSqlite();
+        $store->setForUser('os', 'theme', 'light', 'ann');
+        $lost = $orm->getTransactionManager()->run(static function () use ($store, $claims, $orm): bool {
+            $won = $claims->claimForUser('os', 'theme', 'dark', 'blue', 'ann');
+            $store->getForUser('os', 'theme', 'ann');
+            // Stands in for a snapshot: what this request has cached is no longer what is stored.
+            $orm->getQueryAdapter()->execute("UPDATE platform_settings SET value = '\"later\"'");
+
+            return !$won;
+        });
+
+        self::assertSame([true, 'later'], [$lost, $store->getForUser('os', 'theme', 'ann')]);
+    }
+
     #[Test]
     public function the_same_keys_are_refused_as_by_the_store(): void
     {
