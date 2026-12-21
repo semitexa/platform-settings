@@ -18,14 +18,18 @@ final class PersonalSettingClaimsTest extends TestCase
 {
     private const LIST = ['en', 'uk'];
 
+    /** What the process held outside a coroutine before the test: a tenant context, for one. */
+    private mixed $registryBefore = null;
+
     protected function setUp(): void
     {
+        $this->registryBefore = (new \ReflectionProperty(CoroutineLocal::class, 'cliStore'))->getValue();
         CoroutineLocal::resetCliStore();
     }
 
     protected function tearDown(): void
     {
-        CoroutineLocal::resetCliStore();
+        (new \ReflectionProperty(CoroutineLocal::class, 'cliStore'))->setValue(null, $this->registryBefore);
     }
 
     #[Test]
