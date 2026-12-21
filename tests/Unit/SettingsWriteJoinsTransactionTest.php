@@ -8,9 +8,11 @@ use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Core\Environment;
 use Semitexa\Core\Support\CoroutineLocal;
+use Semitexa\Core\Tenant\DefaultTenantContextStore;
 use Semitexa\Core\Tenant\TenantContextAccess;
 use Semitexa\Orm\Domain\Model\ConnectionConfig;
 use Semitexa\Orm\OrmManager;
+use Semitexa\Platform\Settings\Application\Service\PersonalSettingClaims;
 use Semitexa\Platform\Settings\Application\Service\SettingsStore;
 
 /**
@@ -123,6 +125,93 @@ final class SettingsWriteJoinsTransactionTest extends TestCase
         self::assertNull($outcome['insert_read'], 'a read after the rollback finds no inserted setting');
         self::assertSame(['after', 'after'], $outcome['inside'], 'inside, the store reads what it wrote');
         self::assertSame(['before', 'before'], $outcome['after'], 'after the rollback, neither cache serves the rolled-back value');
+    }
+
+    /**
+     * What SQLite cannot show: MySQL compares the column without case or
+     * accents, and only its pooled connections write at the same time.
+     */
+    #[Test]
+    public function on_mysql_values_differ_by_bytes_and_a_race_has_one_winner(): void
+    {
+        $this->requireMysql();
+        $module = self::$module;
+        $outcome = [];
+        $failure = null;
+        $hooks = \Swoole\Runtime::getHookFlags();
+        \Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+        try {
+            \Swoole\Coroutine\run(static function () use ($module, &$outcome, &$failure): void {
+                $orm = new OrmManager();
+                $tenants = new DefaultTenantContextStore();
+                $store = (new \ReflectionClass(SettingsStore::class))->newInstanceWithoutConstructor();
+                $claims = (new \ReflectionClass(PersonalSettingClaims::class))->newInstanceWithoutConstructor();
+                foreach ([$store, $claims] as $service) {
+                    (new \ReflectionProperty($service, 'orm'))->setValue($service, $orm);
+                    (new \ReflectionProperty($service, 'tenantContextStore'))->setValue($service, $tenants);
+                }
+                (new \ReflectionProperty($claims, 'settings'))->setValue($claims, $store);
+                try {
+                    $store->set($module, 'theme', 'Dark');
+                    $store->setForUser($module, 'theme', 'Dark', 'ann');
+                    $outcome['case'] = [
+                        $store->claim($module, 'theme', 'dark', 'x'),
+                        $claims->claimForUser($module, 'theme', 'dark', 'x', 'ann'),
+                        $store->claim($module, 'theme', 'Dark', 'ґ'),
+                        $claims->claimForUser($module, 'theme', 'Dark', 'ґ', 'ann'),
+                        $claims->claimForUser($module, 'theme', 'ґ', 'y', 'ann'),
+                    ];
+
+                    foreach (['first' => null, 'next' => 'start'] as $key => $expected) {
+                        if ($expected !== null) {
+                            $store->setForUser($module, $key, $expected, 'ann');
+                        }
+                        $wins = [];
+                        $group = new \Swoole\Coroutine\WaitGroup();
+                        for ($i = 0; $i < 6; $i++) {
+                            $group->add();
+                            \Swoole\Coroutine::create(static function () use ($claims, $module, $key, $expected, $i, $group, &$wins, &$failure): void {
+                                try {
+                                    if ($claims->claimForUser($module, $key, $expected, 'writer-' . $i, 'ann')) {
+                                        $wins[] = 'writer-' . $i;
+                                    }
+                                } catch (\Throwable $e) {
+                                    $failure = $e;
+                                } finally {
+                                    $group->done();
+                                }
+                            });
+                        }
+                        $group->wait();
+                        $outcome[$key] = [count($wins), ($wins[0] ?? null) === $store->getForUser($module, $key, 'ann')];
+                    }
+                } catch (\Throwable $e) {
+                    $failure = $e;
+                } finally {
+                    try {
+                        $orm->getQueryAdapter()->execute(
+                            'DELETE FROM `platform_settings` WHERE module_key = :m AND tenant_id = :t',
+                            ['m' => $module, 't' => TenantContextAccess::tenantIdOrDefault($tenants->tryGet())],
+                        );
+                    } catch (\Throwable $e) {
+                        $failure ??= $e;
+                    } finally {
+                        $orm->shutdown();
+                    }
+                }
+            });
+        } finally {
+            \Swoole\Runtime::enableCoroutine(0);
+            \Swoole\Coroutine::set(['hook_flags' => $hooks ?: SWOOLE_HOOK_ALL]);
+        }
+
+        if ($failure !== null) {
+            throw $failure;
+        }
+        self::assertSame(
+            ['case' => [false, false, true, true, true], 'first' => [1, true], 'next' => [1, true]],
+            $outcome,
+        );
     }
 
     /** A rolled-back savepoint drops what its reads cached, and the outer commit keeps it dropped (review). */
