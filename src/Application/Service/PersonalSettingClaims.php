@@ -12,6 +12,7 @@ use Semitexa\Orm\Application\Service\OrmBackedStore;
 use Semitexa\Orm\Exception\ConstraintViolationException;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Platform\Settings\Domain\Contract\PersonalSettingClaimsInterface;
+use Semitexa\Platform\Settings\Domain\Contract\SettingsStoreInterface;
 
 /**
  * The compare-and-set on a personal row of `platform_settings`. The value is
@@ -31,8 +32,15 @@ final class PersonalSettingClaims implements PersonalSettingClaimsInterface
     #[InjectAsReadonly]
     protected TenantContextStoreInterface $tenantContextStore;
 
+    #[InjectAsReadonly]
+    protected SettingsStoreInterface $settings;
+
     public function claimForUser(string $moduleKey, string $key, mixed $expected, mixed $next, string $userId): bool
     {
+        if (!$this->settings instanceof SettingsStore) {
+            // It would compare and write a table the project does not read, and that nobody clears with the account.
+            throw new \LogicException(sprintf('%s keeps the settings, so it needs its own %s: the shipped one writes platform_settings.', $this->settings::class, PersonalSettingClaimsInterface::class));
+        }
         SettingScope::requireUserId($userId);
         SettingScope::validateModuleKey($moduleKey);
         SettingScope::validateKey($key);

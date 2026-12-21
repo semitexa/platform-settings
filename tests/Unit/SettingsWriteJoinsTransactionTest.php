@@ -150,6 +150,7 @@ final class SettingsWriteJoinsTransactionTest extends TestCase
                     (new \ReflectionProperty($service, 'orm'))->setValue($service, $orm);
                     (new \ReflectionProperty($service, 'tenantContextStore'))->setValue($service, $tenants);
                 }
+                (new \ReflectionProperty($claims, 'settings'))->setValue($claims, $store);
                 try {
                     $store->set($module, 'theme', 'Dark');
                     $store->setForUser($module, 'theme', 'Dark', 'ann');

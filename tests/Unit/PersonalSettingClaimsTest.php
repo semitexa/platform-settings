@@ -12,6 +12,8 @@ use Semitexa\Orm\Domain\Model\ConnectionConfig;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Platform\Settings\Application\Service\PersonalSettingClaims;
 use Semitexa\Platform\Settings\Application\Service\SettingsStore;
+use Semitexa\Platform\Settings\Domain\Contract\PersonalSettingClaimsInterface;
+use Semitexa\Platform\Settings\Domain\Contract\SettingsStoreInterface;
 
 /** One person's setting changes only if it still is what the caller read (tk-settings-claim-for-user). The race itself is in SettingsWriteJoinsTransactionTest, which has MySQL. */
 final class PersonalSettingClaimsTest extends TestCase
@@ -130,6 +132,23 @@ final class PersonalSettingClaimsTest extends TestCase
         self::assertSame(['light', 'dark'], [$inside, $store->getForUser('os', 'theme', 'ann')]);
     }
 
+    /** Review, platform-settings#26: with a store of its own, the project's values are not in this table. */
+    #[Test]
+    public function with_another_store_the_shipped_claims_refuse(): void
+    {
+        [, $claims, $orm] = self::onSqlite();
+        (new \ReflectionProperty($claims, 'settings'))->setValue($claims, $this->createStub(SettingsStoreInterface::class));
+        $refused = null;
+        try {
+            $claims->claimForUser('os', 'theme', null, 'light', 'ann');
+        } catch (\LogicException $e) {
+            $refused = $e->getMessage();
+        }
+
+        self::assertStringContainsString('needs its own ' . PersonalSettingClaimsInterface::class, (string) $refused);
+        self::assertSame([], $orm->getQueryAdapter()->execute('SELECT id FROM platform_settings')->rows);
+    }
+
     #[Test]
     public function the_same_keys_are_refused_as_by_the_store(): void
     {
@@ -166,6 +185,7 @@ final class PersonalSettingClaimsTest extends TestCase
             (new \ReflectionProperty($service, 'orm'))->setValue($service, $orm);
             (new \ReflectionProperty($service, 'tenantContextStore'))->setValue($service, $tenants);
         }
+        (new \ReflectionProperty($claims, 'settings'))->setValue($claims, $store);
 
         return [$store, $claims, $orm];
     }
