@@ -1,0 +1,168 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Semitexa\Platform\Settings\Tests\Unit;
+
+use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\TestCase;
+use Semitexa\Core\Support\CoroutineLocal;
+use Semitexa\Core\Tenant\DefaultTenantContextStore;
+use Semitexa\Orm\Domain\Model\ConnectionConfig;
+use Semitexa\Orm\OrmManager;
+use Semitexa\Platform\Settings\Application\Service\PersonalSettingClaims;
+use Semitexa\Platform\Settings\Application\Service\SettingsStore;
+
+/** One person's setting changes only if it still is what the caller read (tk-settings-claim-for-user). The race itself is in SettingsWriteJoinsTransactionTest, which has MySQL. */
+final class PersonalSettingClaimsTest extends TestCase
+{
+    private const LIST = ['en', 'uk'];
+
+    protected function setUp(): void
+    {
+        CoroutineLocal::resetCliStore();
+    }
+
+    protected function tearDown(): void
+    {
+        CoroutineLocal::resetCliStore();
+    }
+
+    #[Test]
+    public function of_two_changes_to_the_value_both_read_the_first_wins(): void
+    {
+        [$store, $claims] = self::onSqlite();
+        $store->setForUser('os', 'layouts', self::LIST, 'ann');
+
+        self::assertTrue($claims->claimForUser('os', 'layouts', self::LIST, ['en'], 'ann'));
+        self::assertFalse($claims->claimForUser('os', 'layouts', self::LIST, ['en', 'uk', 'de'], 'ann'));
+        self::assertSame(['en'], $store->getForUser('os', 'layouts', 'ann'));
+    }
+
+    #[Test]
+    public function of_two_first_writes_the_first_wins(): void
+    {
+        [$store, $claims] = self::onSqlite();
+
+        self::assertTrue($claims->claimForUser('os', 'layouts', null, ['en'], 'ann'));
+        self::assertFalse($claims->claimForUser('os', 'layouts', null, ['uk'], 'ann'));
+        self::assertSame(['en'], $store->getForUser('os', 'layouts', 'ann'));
+    }
+
+    #[Test]
+    public function a_change_to_a_value_removed_meanwhile_does_not_bring_it_back(): void
+    {
+        [$store, $claims] = self::onSqlite();
+        $store->setForUser('os', 'layouts', self::LIST, 'ann');
+        $store->removeForUser('os', 'layouts', 'ann');
+
+        self::assertFalse($claims->claimForUser('os', 'layouts', self::LIST, ['en'], 'ann'));
+        self::assertFalse($store->hasForUser('os', 'layouts', 'ann'));
+    }
+
+    #[Test]
+    public function what_get_for_user_answers_is_what_can_be_expected(): void
+    {
+        [$store, $claims, $orm] = self::onSqlite();
+        // An empty object reads back as an empty array, and a stored null or '' as nothing set.
+        foreach (['object' => new \stdClass(), 'null' => null, 'float' => 1.0, 'text' => 'ґанок / "x"'] as $key => $value) {
+            $store->setForUser('os', $key, $value, 'ann');
+        }
+        $store->setForUser('os', 'blank', 'x', 'ann');
+        $orm->getQueryAdapter()->execute("UPDATE platform_settings SET value = '' WHERE setting_key = 'blank'");
+        CoroutineLocal::resetCliStore();
+
+        foreach (['object', 'null', 'float', 'text', 'blank'] as $key) {
+            $read = $store->getForUser('os', $key, 'ann');
+            self::assertTrue($claims->claimForUser('os', $key, $read, 'changed', 'ann'), $key);
+            self::assertSame('changed', $store->getForUser('os', $key, 'ann'), $key);
+        }
+    }
+
+    #[Test]
+    public function a_claim_touches_no_other_person_no_shared_setting_and_no_other_site(): void
+    {
+        [$store, $claims] = self::onSqlite();
+        $store->set('os', 'theme', 'dark');
+        $store->setForUser('os', 'theme', 'dark', 'bob');
+
+        self::assertTrue($claims->claimForUser('os', 'theme', null, 'light', 'ann'));
+        self::assertSame(
+            ['light', 'dark', 'dark'],
+            [$store->getForUser('os', 'theme', 'ann'), $store->getForUser('os', 'theme', 'bob'), $store->get('os', 'theme')],
+        );
+    }
+
+    #[Test]
+    public function a_lost_claim_leaves_the_request_reading_the_value_that_won(): void
+    {
+        [$store, $claims, $orm] = self::onSqlite();
+        $store->setForUser('os', 'theme', 'dark', 'ann');
+        self::assertSame('dark', $store->getForUser('os', 'theme', 'ann'));
+        // Another worker's write: this request's cache does not know of it.
+        $orm->getQueryAdapter()->execute("UPDATE platform_settings SET value = '\"light\"'");
+
+        self::assertFalse($claims->claimForUser('os', 'theme', 'dark', 'blue', 'ann'));
+        self::assertSame('light', $store->getForUser('os', 'theme', 'ann'));
+    }
+
+    #[Test]
+    public function a_claim_rolled_back_with_its_transaction_is_not_read_afterwards(): void
+    {
+        [$store, $claims, $orm] = self::onSqlite();
+        $store->setForUser('os', 'theme', 'dark', 'ann');
+        $inside = null;
+        $undo = new \RuntimeException('undo');
+        try {
+            $orm->getTransactionManager()->run(static function () use ($store, $claims, $undo, &$inside): void {
+                $claims->claimForUser('os', 'theme', 'dark', 'light', 'ann');
+                $inside = $store->getForUser('os', 'theme', 'ann');
+                throw $undo;
+            });
+        } catch (\RuntimeException $e) {
+            self::assertSame($undo, $e);
+        }
+
+        self::assertSame(['light', 'dark'], [$inside, $store->getForUser('os', 'theme', 'ann')]);
+    }
+
+    #[Test]
+    public function the_same_keys_are_refused_as_by_the_store(): void
+    {
+        [, $claims] = self::onSqlite();
+        $refused = [];
+        foreach ([['', 'k', 'ann'], ['os', '', 'ann'], ['os', 'k', '']] as [$module, $key, $user]) {
+            try {
+                $claims->claimForUser($module, $key, null, 1, $user);
+            } catch (\InvalidArgumentException $e) {
+                $refused[] = $e->getMessage();
+            }
+        }
+
+        self::assertSame(['moduleKey must be 1-128 characters', 'key must be 1-255 characters', 'userId is required'], $refused);
+    }
+
+    /** @return array{SettingsStore, PersonalSettingClaims, OrmManager} */
+    private static function onSqlite(): array
+    {
+        $orm = new OrmManager(config: new ConnectionConfig(driver: 'sqlite', sqliteMemory: true));
+        $orm->getAdapter()->execute('CREATE TABLE platform_settings (id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT,
+            module_key TEXT NOT NULL, setting_key TEXT NOT NULL, value TEXT NOT NULL, created_at TEXT, updated_at TEXT, updated_by TEXT)');
+
+        return self::over($orm);
+    }
+
+    /** @return array{SettingsStore, PersonalSettingClaims, OrmManager} */
+    private static function over(OrmManager $orm): array
+    {
+        $tenants = new DefaultTenantContextStore();
+        $store = (new \ReflectionClass(SettingsStore::class))->newInstanceWithoutConstructor();
+        $claims = (new \ReflectionClass(PersonalSettingClaims::class))->newInstanceWithoutConstructor();
+        foreach ([$store, $claims] as $service) {
+            (new \ReflectionProperty($service, 'orm'))->setValue($service, $orm);
+            (new \ReflectionProperty($service, 'tenantContextStore'))->setValue($service, $tenants);
+        }
+
+        return [$store, $claims, $orm];
+    }
+}

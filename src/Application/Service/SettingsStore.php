@@ -33,9 +33,6 @@ final class SettingsStore implements SettingsStoreInterface
 {
     use OrmBackedStore;
 
-    private const MODULE_KEY_MAX = 128;
-    private const KEY_MAX = 255;
-
     /**
      * What this request has already read. A separate object: cache identity, the
      * stored rows and the module warm marker are one concern, and this class was
@@ -83,7 +80,7 @@ final class SettingsStore implements SettingsStoreInterface
 
     public function getForUser(string $moduleKey, string $key, string $userId): mixed
     {
-        $this->requireUserId($userId);
+        SettingScope::requireUserId($userId);
 
         return $this->getByScope($moduleKey, $key, $userId);
     }
@@ -95,14 +92,14 @@ final class SettingsStore implements SettingsStoreInterface
 
     public function setForUser(string $moduleKey, string $key, mixed $value, string $userId): void
     {
-        $this->requireUserId($userId);
+        SettingScope::requireUserId($userId);
         $this->setByScope($moduleKey, $key, $value, $userId);
     }
 
     public function claim(string $moduleKey, string $key, mixed $expected, mixed $next): bool
     {
-        $this->validateModuleKey($moduleKey);
-        $this->validateKey($key);
+        SettingScope::validateModuleKey($moduleKey);
+        SettingScope::validateKey($key);
 
         $encodedNext = json_encode($next, \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES);
         $now = (new \DateTimeImmutable())->format('Y-m-d H:i:s.u');
@@ -129,14 +126,14 @@ final class SettingsStore implements SettingsStoreInterface
                 AND module_key = :module_key
                 AND setting_key = :setting_key
                 AND user_id IS NULL
-                AND value = :expected_value',
+                AND HEX(value) = :expected_value',
             [
                 'next_value' => $encodedNext,
                 'updated_at' => $now,
                 'tenant_id' => $this->currentTenantId(),
                 'module_key' => $moduleKey,
                 'setting_key' => $key,
-                'expected_value' => $encodedExpected,
+                'expected_value' => SettingScope::bytes($encodedExpected),
             ],
         );
 
@@ -155,7 +152,7 @@ final class SettingsStore implements SettingsStoreInterface
 
     public function getAllForUser(string $moduleKey, string $userId): array
     {
-        $this->requireUserId($userId);
+        SettingScope::requireUserId($userId);
 
         return $this->getAllByScope($moduleKey, $userId);
     }
@@ -167,7 +164,7 @@ final class SettingsStore implements SettingsStoreInterface
 
     public function removeForUser(string $moduleKey, string $key, string $userId): void
     {
-        $this->requireUserId($userId);
+        SettingScope::requireUserId($userId);
         $this->removeByScope($moduleKey, $key, $userId);
     }
 
@@ -178,15 +175,15 @@ final class SettingsStore implements SettingsStoreInterface
 
     public function hasForUser(string $moduleKey, string $key, string $userId): bool
     {
-        $this->requireUserId($userId);
+        SettingScope::requireUserId($userId);
 
         return $this->existsByScope($moduleKey, $key, $userId);
     }
 
     private function getByScope(string $moduleKey, string $key, ?string $userId): mixed
     {
-        $this->validateModuleKey($moduleKey);
-        $this->validateKey($key);
+        SettingScope::validateModuleKey($moduleKey);
+        SettingScope::validateKey($key);
 
         $resource = $this->findResource($moduleKey, $key, $userId);
         if ($resource === null || $resource->isBlank()) {
@@ -212,8 +209,8 @@ final class SettingsStore implements SettingsStoreInterface
      */
     private function setByScope(string $moduleKey, string $key, mixed $value, ?string $userId): void
     {
-        $this->validateModuleKey($moduleKey);
-        $this->validateKey($key);
+        SettingScope::validateModuleKey($moduleKey);
+        SettingScope::validateKey($key);
 
         $encoded = json_encode($value, \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES);
         $now = (new \DateTimeImmutable())->format('Y-m-d H:i:s.u');
@@ -232,7 +229,7 @@ final class SettingsStore implements SettingsStoreInterface
                  VALUES (:id, :tenant_id, {$userClause}, :module_key, :setting_key, :value, :created_at, :updated_at)",
                 array_merge(
                     [
-                        'id' => self::scopeId($this->currentTenantId(), $moduleKey, $key, $userId),
+                        'id' => SettingScope::id($this->currentTenantId(), $moduleKey, $key, $userId),
                         'tenant_id' => $this->currentTenantId(),
                         'module_key' => $moduleKey,
                         'setting_key' => $key,
@@ -281,22 +278,11 @@ final class SettingsStore implements SettingsStoreInterface
     }
 
     /**
-     * Deterministic id for a setting scope — the same (module, key, user) always
-     * hashes to the same 32-char id, so concurrent first-writers collide on the
-     * primary key instead of creating duplicate rows. Fits the Varchar(36) id
-     * column; distinct in shape from the legacy UUIDv7 ids, which stay valid.
-     */
-    private static function scopeId(string $tenantId, string $moduleKey, string $key, ?string $userId): string
-    {
-        return substr(hash('sha256', $tenantId . "\0" . ($userId ?? '') . "\0" . $moduleKey . "\0" . $key), 0, 32);
-    }
-
-    /**
      * @return array<string, mixed>
      */
     private function getAllByScope(string $moduleKey, ?string $userId): array
     {
-        $this->validateModuleKey($moduleKey);
+        SettingScope::validateModuleKey($moduleKey);
 
         $load = function () use ($moduleKey, $userId): array {
             $out = [];
@@ -317,8 +303,8 @@ final class SettingsStore implements SettingsStoreInterface
 
     private function removeByScope(string $moduleKey, string $key, ?string $userId): void
     {
-        $this->validateModuleKey($moduleKey);
-        $this->validateKey($key);
+        SettingScope::validateModuleKey($moduleKey);
+        SettingScope::validateKey($key);
 
         // useCache: false — a delete decided from a cached absence silently does nothing
         // when another request inserted the row after this one cached "not there".
@@ -331,8 +317,8 @@ final class SettingsStore implements SettingsStoreInterface
 
     private function existsByScope(string $moduleKey, string $key, ?string $userId): bool
     {
-        $this->validateModuleKey($moduleKey);
-        $this->validateKey($key);
+        SettingScope::validateModuleKey($moduleKey);
+        SettingScope::validateKey($key);
 
         return $this->findResource($moduleKey, $key, $userId) !== null;
     }
@@ -444,26 +430,6 @@ final class SettingsStore implements SettingsStoreInterface
         return $this->domainRepository(SettingResource::class, Setting::class);
     }
 
-    private function requireUserId(string $userId): void
-    {
-        if ($userId === '') {
-            throw new \InvalidArgumentException('userId is required');
-        }
-    }
-
-    private function validateModuleKey(string $moduleKey): void
-    {
-        if ($moduleKey === '' || strlen($moduleKey) > self::MODULE_KEY_MAX) {
-            throw new \InvalidArgumentException('moduleKey must be 1-' . self::MODULE_KEY_MAX . ' characters');
-        }
-    }
-
-    private function validateKey(string $key): void
-    {
-        if ($key === '' || strlen($key) > self::KEY_MAX) {
-            throw new \InvalidArgumentException('key must be 1-' . self::KEY_MAX . ' characters');
-        }
-    }
     private function reads(): SettingsReadCache
     {
         return $this->reads ??= new SettingsReadCache();
