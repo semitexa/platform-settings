@@ -154,14 +154,22 @@ final class PersonalSettingClaimsTest extends TestCase
     public function null_is_no_value_to_claim(): void
     {
         [$store, $claims] = self::onSqlite();
-        $refused = null;
-        try {
-            $claims->claimForUser('os', 'theme', null, null, 'ann');
-        } catch (\InvalidArgumentException $e) {
-            $refused = $e->getMessage();
+        $refused = [];
+        $nothing = new class implements \JsonSerializable {
+            public function jsonSerialize(): mixed
+            {
+                return null;
+            }
+        };
+        foreach ([null, $nothing] as $next) {
+            try {
+                $claims->claimForUser('os', 'theme', null, $next, 'ann');
+            } catch (\InvalidArgumentException $e) {
+                $refused[] = $e->getMessage();
+            }
         }
 
-        self::assertSame(['A claim writes a value; null reads as nothing set. removeForUser() clears a setting.', false], [$refused, $store->hasForUser('os', 'theme', 'ann')]);
+        self::assertSame([array_fill(0, 2, 'A claim writes a value; null reads as nothing set. removeForUser() clears a setting.'), false], [$refused, $store->hasForUser('os', 'theme', 'ann')]);
     }
 
     /** Review, platform-settings#26: what a transaction reads after a lost claim may be its old snapshot. */

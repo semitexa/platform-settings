@@ -41,14 +41,15 @@ final class PersonalSettingClaims implements PersonalSettingClaimsInterface
             // It would compare and write a table the project does not read, and that nobody clears with the account.
             throw new \LogicException(sprintf('%s keeps the settings, so it needs its own %s: the shipped one writes platform_settings.', $this->settings::class, PersonalSettingClaimsInterface::class));
         }
-        if ($next === null) {
-            // It would read as nothing set, so the next one to expect that would win as well.
-            throw new \InvalidArgumentException('A claim writes a value; null reads as nothing set. removeForUser() clears a setting.');
-        }
         SettingScope::requireUserId($userId);
         SettingScope::validateModuleKey($moduleKey);
         SettingScope::validateKey($key);
         $encoded = json_encode($next, self::JSON);
+        if ($encoded === 'null') {
+            // It would read as nothing set, so the next one to expect that would win as well. Judged
+            // as written: an object may serialize to null.
+            throw new \InvalidArgumentException('A claim writes a value; null reads as nothing set. removeForUser() clears a setting.');
+        }
         $scope = [
             'tenant_id' => TenantContextAccess::tenantIdOrDefault($this->tenantContextStore->tryGet()),
             'user_id' => $userId,
