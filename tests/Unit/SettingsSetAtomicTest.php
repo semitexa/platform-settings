@@ -7,6 +7,8 @@ namespace Semitexa\Platform\Settings\Tests\Unit;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Orm\Adapter\DatabaseAdapterInterface;
+use Semitexa\Orm\Adapter\QueryResult;
+use Semitexa\Orm\Adapter\ServerCapability;
 use Semitexa\Orm\Domain\Model\ConnectionConfig;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Platform\Settings\Application\Service\SettingsStore;
@@ -123,6 +125,71 @@ final class SettingsSetAtomicTest extends TestCase
         });
 
         self::assertSame(1, $this->rowCount('os', 'contended'), 'one row per scope');
+    }
+
+    /** Its id says nothing of its scope, so an INSERT would not collide with it. */
+    #[Test]
+    public function a_row_kept_under_a_random_id_by_an_older_version_is_written_over(): void
+    {
+        $this->db->execute(
+            "INSERT INTO platform_settings (id, tenant_id, module_key, setting_key, value, created_at, updated_at)
+             VALUES ('0199c1f0-7e6a-7bbb-8f00-0242ac120002', 'default', 'os', 'theme', '\"dark\"', '2026-01-01 12:00:00', '2026-01-01 12:00:00')",
+        );
+
+        $this->store->set('os', 'theme', 'light');
+
+        self::assertSame(1, $this->rowCount('os', 'theme'));
+        self::assertSame('light', $this->store->get('os', 'theme'));
+    }
+
+    #[Test]
+    public function a_writer_who_was_not_the_first_writes_over_the_first(): void
+    {
+        $orm = new OrmManager(config: new ConnectionConfig(driver: 'sqlite', sqliteMemory: true));
+        $other = clone $this->store;
+        // The other one writes between this one's UPDATE, which finds no row, and its INSERT.
+        $between = new class($this->db, static fn () => $other->set('os', 'theme', 'dark')) implements DatabaseAdapterInterface {
+            public function __construct(private readonly DatabaseAdapterInterface $db, private ?\Closure $meanwhile)
+            {
+            }
+
+            public function supports(ServerCapability $capability): bool
+            {
+                return $this->db->supports($capability);
+            }
+
+            public function getServerVersion(): string
+            {
+                return $this->db->getServerVersion();
+            }
+
+            public function execute(string $sql, array $params = []): QueryResult
+            {
+                if (str_starts_with($sql, 'INSERT') && $this->meanwhile !== null) {
+                    [$meanwhile, $this->meanwhile] = [$this->meanwhile, null];
+                    $meanwhile();
+                }
+
+                return $this->db->execute($sql, $params);
+            }
+
+            public function query(string $sql): QueryResult
+            {
+                return $this->db->query($sql);
+            }
+
+            public function lastInsertId(): string
+            {
+                return $this->db->lastInsertId();
+            }
+        };
+        (new \ReflectionProperty(OrmManager::class, 'adapter'))->setValue($orm, $between);
+        (new \ReflectionProperty(SettingsStore::class, 'orm'))->setValue($this->store, $orm);
+
+        $this->store->set('os', 'theme', 'light');
+
+        self::assertSame(1, $this->rowCount('os', 'theme'));
+        self::assertSame('light', $this->store->get('os', 'theme'));
     }
 
     #[Test]

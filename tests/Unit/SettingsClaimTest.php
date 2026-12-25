@@ -6,9 +6,11 @@ namespace Semitexa\Platform\Settings\Tests\Unit;
 
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
+use Semitexa\Core\Support\CoroutineLocal;
 use Semitexa\Orm\Adapter\DatabaseAdapterInterface;
 use Semitexa\Orm\Domain\Model\ConnectionConfig;
 use Semitexa\Orm\OrmManager;
+use Semitexa\Platform\Settings\Application\Service\SettingScope;
 use Semitexa\Platform\Settings\Application\Service\SettingsStore;
 
 /**
@@ -23,8 +25,13 @@ final class SettingsClaimTest extends TestCase
     private SettingsStore $store;
     private DatabaseAdapterInterface $db;
 
+    /** What the process held outside a coroutine before the test; what a request has read is kept there as well. */
+    private mixed $registryBefore = null;
+
     protected function setUp(): void
     {
+        $this->registryBefore = (new \ReflectionProperty(CoroutineLocal::class, 'cliStore'))->getValue();
+        CoroutineLocal::resetCliStore();
         $orm = new OrmManager(config: new ConnectionConfig(driver: 'sqlite', sqliteMemory: true));
         $this->db = $orm->getAdapter();
         $this->db->execute(
@@ -44,11 +51,34 @@ final class SettingsClaimTest extends TestCase
         (new \ReflectionProperty(SettingsStore::class, 'orm'))->setValue($this->store, $orm);
     }
 
+    protected function tearDown(): void
+    {
+        (new \ReflectionProperty(CoroutineLocal::class, 'cliStore'))->setValue(null, $this->registryBefore);
+    }
+
     #[Test]
     public function claiming_an_absent_setting_seeds_it_and_wins(): void
     {
         self::assertTrue($this->store->claim('os', 'weave.cursor', '', 'batch-1'));
         self::assertSame('batch-1', $this->store->get('os', 'weave.cursor'));
+    }
+
+    /** Both found nothing set, and wrote: the second went over the first, and was told that it had won (CodeRabbit on os#91). */
+    #[Test]
+    public function of_two_first_claims_at_once_one_wins(): void
+    {
+        // The other one's, written after this one looked: here it is one the look does not find.
+        $this->db->execute(
+            "INSERT INTO platform_settings (id, tenant_id, module_key, setting_key, value, created_at, updated_at)
+             VALUES (:id, 'not yet', 'os', 'weave.cursor', '\"batch-1\"', '2026-12-25 12:00:00', '2026-12-25 12:00:00')",
+            ['id' => SettingScope::id('default', 'os', 'weave.cursor', null)],
+        );
+        self::assertNull($this->store->get('os', 'weave.cursor'));
+
+        self::assertFalse($this->store->claim('os', 'weave.cursor', null, 'batch-2'));
+
+        $this->db->execute('UPDATE platform_settings SET tenant_id = :tenant', ['tenant' => 'default']);
+        self::assertSame('batch-1', $this->store->get('os', 'weave.cursor'), 'and what this request read before is out of date');
     }
 
     #[Test]
@@ -61,6 +91,21 @@ final class SettingsClaimTest extends TestCase
         self::assertFalse($this->store->claim('os', 'weave.cursor', 'batch-1', 'batch-2'), 'second worker loses');
         self::assertFalse($this->store->claim('os', 'weave.cursor', 'batch-1', 'batch-2'), 'and every worker after');
 
+        self::assertSame('batch-2', $this->store->get('os', 'weave.cursor'));
+    }
+
+    /** What this request read earlier is what is being checked. */
+    #[Test]
+    public function a_claim_looks_past_what_the_request_has_read(): void
+    {
+        self::assertNull($this->store->get('os', 'weave.cursor'));
+        $this->db->execute(
+            "INSERT INTO platform_settings (id, tenant_id, module_key, setting_key, value, created_at, updated_at)
+             VALUES (:id, 'default', 'os', 'weave.cursor', '\"batch-1\"', '2026-12-25 12:00:00', '2026-12-25 12:00:00')",
+            ['id' => SettingScope::id('default', 'os', 'weave.cursor', null)],
+        );
+
+        self::assertTrue($this->store->claim('os', 'weave.cursor', 'batch-1', 'batch-2'));
         self::assertSame('batch-2', $this->store->get('os', 'weave.cursor'));
     }
 

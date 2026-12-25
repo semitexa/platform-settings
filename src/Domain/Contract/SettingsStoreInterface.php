@@ -32,8 +32,8 @@ interface SettingsStoreInterface
      *
      * Contract: for an EXISTING setting the transition is atomic (a guarded
      * conditional UPDATE), so exactly one concurrent caller with the same
-     * $expected wins. Seeding an absent setting is best-effort (returns true)
-     * — the first-ever write is not a contended path.
+     * $expected wins. An absent setting is seeded by the first caller, whatever
+     * it expected; the others that found it absent lose.
      */
     public function claim(string $moduleKey, string $key, mixed $expected, mixed $next): bool;
 

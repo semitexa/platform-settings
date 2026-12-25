@@ -9,7 +9,6 @@ use Semitexa\Core\Attribute\SatisfiesServiceContract;
 use Semitexa\Core\Tenant\TenantContextAccess;
 use Semitexa\Core\Tenant\TenantContextStoreInterface;
 use Semitexa\Orm\Application\Service\OrmBackedStore;
-use Semitexa\Orm\Exception\ConstraintViolationException;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Platform\Settings\Domain\Contract\PersonalSettingClaimsInterface;
 use Semitexa\Platform\Settings\Domain\Contract\SettingsStoreInterface;
@@ -74,7 +73,7 @@ final class PersonalSettingClaims implements PersonalSettingClaimsInterface
             }
 
             return $stored === null
-                ? $this->insert($scope, $encoded)
+                ? SettingFirstWrite::insert($this->orm()->getQueryAdapter(), $scope['tenant_id'], $moduleKey, $key, $userId, $encoded)
                 : $this->replace($scope, $stored, $encoded);
         } finally {
             // Lost or won, what this request read before is out of date; and once more when a transaction
@@ -87,30 +86,6 @@ final class PersonalSettingClaims implements PersonalSettingClaimsInterface
     }
 
     /** @param array{tenant_id: string, user_id: string, module_key: string, setting_key: string} $scope */
-    private function insert(array $scope, string $value): bool
-    {
-        $now = self::now();
-        try {
-            $this->orm()->getQueryAdapter()->execute(
-                'INSERT INTO `platform_settings`
-                    (id, tenant_id, user_id, module_key, setting_key, value, created_at, updated_at)
-                 VALUES (:id, :tenant_id, :user_id, :module_key, :setting_key, :value, :created_at, :updated_at)',
-                $scope + [
-                    // The id every first write of this scope uses, so two of them collide.
-                    'id' => SettingScope::id($scope['tenant_id'], $scope['module_key'], $scope['setting_key'], $scope['user_id']),
-                    'value' => $value,
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ],
-            );
-        } catch (ConstraintViolationException) {
-            return false;
-        }
-
-        return true;
-    }
-
-    /** @param array{tenant_id: string, user_id: string, module_key: string, setting_key: string} $scope */
     private function replace(array $scope, string $stored, string $value): bool
     {
         return $this->orm()->getQueryAdapter()->execute(
@@ -119,12 +94,7 @@ final class PersonalSettingClaims implements PersonalSettingClaimsInterface
               WHERE tenant_id = :tenant_id AND user_id = :user_id
                 AND module_key = :module_key AND setting_key = :setting_key
                 AND HEX(value) = :stored',
-            $scope + ['value' => $value, 'updated_at' => self::now(), 'stored' => SettingScope::bytes($stored)],
+            $scope + ['value' => $value, 'updated_at' => (new \DateTimeImmutable())->format('Y-m-d H:i:s.u'), 'stored' => SettingScope::bytes($stored)],
         )->rowCount === 1;
-    }
-
-    private static function now(): string
-    {
-        return (new \DateTimeImmutable())->format('Y-m-d H:i:s.u');
     }
 }
