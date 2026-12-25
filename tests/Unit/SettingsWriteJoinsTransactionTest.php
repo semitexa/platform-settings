@@ -188,6 +188,25 @@ final class SettingsWriteJoinsTransactionTest extends TestCase
                         $kept = $user === null ? $store->get($module, $key) : $store->getForUser($module, $key, $user);
                         $outcome[$key] = [count($wins), ($wins[0] ?? null) === $kept];
                     }
+
+                    // One whose transaction began before the winner's write does not see it until the end of it.
+                    $orm->getTransactionManager()->run(static function () use ($orm, $store, $module, &$outcome, &$failure): void {
+                        $orm->getQueryAdapter()->execute('SELECT 1 FROM `platform_settings` LIMIT 1');
+                        $before = $store->get($module, 'lock');
+                        $group = new \Swoole\Coroutine\WaitGroup(1);
+                        \Swoole\Coroutine::create(static function () use ($store, $module, $group, &$failure): void {
+                            try {
+                                $store->set($module, 'lock', 'winner');
+                            } catch (\Throwable $e) {
+                                $failure = $e;
+                            } finally {
+                                $group->done();
+                            }
+                        });
+                        $group->wait();
+                        $outcome['lost'] = [$before, $store->claim($module, 'lock', null, 'mine'), $store->get($module, 'lock')];
+                    });
+                    $outcome['lost'][] = $store->get($module, 'lock');
                 } catch (\Throwable $e) {
                     $failure = $e;
                 } finally {
@@ -212,7 +231,13 @@ final class SettingsWriteJoinsTransactionTest extends TestCase
             throw $failure;
         }
         self::assertSame(
-            ['case' => [false, false, true, true, true], 'first' => [1, true], 'next' => [1, true], 'site' => [1, true]],
+            [
+                'case' => [false, false, true, true, true],
+                'first' => [1, true],
+                'next' => [1, true],
+                'site' => [1, true],
+                'lost' => [null, false, null, 'winner'],
+            ],
             $outcome,
         );
     }

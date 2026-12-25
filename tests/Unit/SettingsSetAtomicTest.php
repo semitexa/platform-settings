@@ -6,6 +6,7 @@ namespace Semitexa\Platform\Settings\Tests\Unit;
 
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
+use Semitexa\Core\Support\CoroutineLocal;
 use Semitexa\Orm\Adapter\DatabaseAdapterInterface;
 use Semitexa\Orm\Adapter\QueryResult;
 use Semitexa\Orm\Adapter\ServerCapability;
@@ -28,8 +29,13 @@ final class SettingsSetAtomicTest extends TestCase
     private SettingsStore $store;
     private DatabaseAdapterInterface $db;
 
+    /** What requests have read outlives a test here, in one registry for all of the process. */
+    private mixed $registryBefore;
+
     protected function setUp(): void
     {
+        $this->registryBefore = (new \ReflectionProperty(CoroutineLocal::class, 'cliStore'))->getValue();
+        CoroutineLocal::resetCliStore();
         $orm = new OrmManager(config: new ConnectionConfig(driver: 'sqlite', sqliteMemory: true));
         $this->db = $orm->getAdapter();
         $this->db->execute(
@@ -47,6 +53,11 @@ final class SettingsSetAtomicTest extends TestCase
 
         $this->store = new SettingsStore();
         (new \ReflectionProperty(SettingsStore::class, 'orm'))->setValue($this->store, $orm);
+    }
+
+    protected function tearDown(): void
+    {
+        (new \ReflectionProperty(CoroutineLocal::class, 'cliStore'))->setValue(null, $this->registryBefore);
     }
 
     private function rowCount(string $module, string $key): int

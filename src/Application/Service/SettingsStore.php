@@ -344,16 +344,22 @@ final class SettingsStore implements SettingsStoreInterface
         return $resource;
     }
 
-    /** Drop one scope after a write; again on rollback or a failed commit (a read since cached the value) and, for the snapshot, on commit. */
+    /**
+     * Drop one scope after a write or a claim, and again when a transaction around it ends, whichever
+     * way: a read inside it cached what only that transaction saw.
+     */
     private function forgetRead(string $moduleKey, string $key, ?string $userId, ?string $tenantId = null): void
     {
         $tenantId ??= $this->currentTenantId();
-        $this->reads()->forget($tenantId, $moduleKey, $key, $userId);
-        // Snapshots hold the global scope only; a per-user write leaves them valid.
-        if ($userId === null) {
-            $this->snapshots?->forget($tenantId, $moduleKey);
-            $this->orm()->getTransactionManager()->afterCommit(fn () => $this->snapshots?->forget($tenantId, $moduleKey));
-        }
+        $forget = function () use ($tenantId, $moduleKey, $key, $userId): void {
+            $this->reads()->forget($tenantId, $moduleKey, $key, $userId);
+            // Snapshots hold the global scope only; a per-user write leaves them valid.
+            if ($userId === null) {
+                $this->snapshots?->forget($tenantId, $moduleKey);
+            }
+        };
+        $forget();
+        $this->orm()->getTransactionManager()->afterCommit($forget);
         $this->orm()->getTransactionManager()->afterRollback(fn () => $this->forgetRead($moduleKey, $key, $userId, $tenantId), evenIfCommitFailed: true);
     }
 
