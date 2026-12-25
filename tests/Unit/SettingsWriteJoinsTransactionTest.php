@@ -162,7 +162,7 @@ final class SettingsWriteJoinsTransactionTest extends TestCase
                         $claims->claimForUser($module, 'theme', 'ґ', 'y', 'ann'),
                     ];
 
-                    foreach (['first' => null, 'next' => 'start'] as $key => $expected) {
+                    foreach ([['first', null, 'ann'], ['next', 'start', 'ann'], ['site', null, null]] as [$key, $expected, $user]) {
                         if ($expected !== null) {
                             $store->setForUser($module, $key, $expected, 'ann');
                         }
@@ -170,9 +170,11 @@ final class SettingsWriteJoinsTransactionTest extends TestCase
                         $group = new \Swoole\Coroutine\WaitGroup();
                         for ($i = 0; $i < 6; $i++) {
                             $group->add();
-                            \Swoole\Coroutine::create(static function () use ($claims, $module, $key, $expected, $i, $group, &$wins, &$failure): void {
+                            \Swoole\Coroutine::create(static function () use ($store, $claims, $module, $key, $expected, $user, $i, $group, &$wins, &$failure): void {
                                 try {
-                                    if ($claims->claimForUser($module, $key, $expected, 'writer-' . $i, 'ann')) {
+                                    if ($user === null
+                                        ? $store->claim($module, $key, $expected, 'writer-' . $i)
+                                        : $claims->claimForUser($module, $key, $expected, 'writer-' . $i, $user)) {
                                         $wins[] = 'writer-' . $i;
                                     }
                                 } catch (\Throwable $e) {
@@ -183,8 +185,28 @@ final class SettingsWriteJoinsTransactionTest extends TestCase
                             });
                         }
                         $group->wait();
-                        $outcome[$key] = [count($wins), ($wins[0] ?? null) === $store->getForUser($module, $key, 'ann')];
+                        $kept = $user === null ? $store->get($module, $key) : $store->getForUser($module, $key, $user);
+                        $outcome[$key] = [count($wins), ($wins[0] ?? null) === $kept];
                     }
+
+                    // One whose transaction began before the winner's write does not see it until the end of it.
+                    $orm->getTransactionManager()->run(static function () use ($orm, $store, $module, &$outcome, &$failure): void {
+                        $orm->getQueryAdapter()->execute('SELECT 1 FROM `platform_settings` LIMIT 1');
+                        $before = $store->get($module, 'lock');
+                        $group = new \Swoole\Coroutine\WaitGroup(1);
+                        \Swoole\Coroutine::create(static function () use ($store, $module, $group, &$failure): void {
+                            try {
+                                $store->set($module, 'lock', 'winner');
+                            } catch (\Throwable $e) {
+                                $failure = $e;
+                            } finally {
+                                $group->done();
+                            }
+                        });
+                        $group->wait();
+                        $outcome['lost'] = [$before, $store->claim($module, 'lock', null, 'mine'), $store->get($module, 'lock')];
+                    });
+                    $outcome['lost'][] = $store->get($module, 'lock');
                 } catch (\Throwable $e) {
                     $failure = $e;
                 } finally {
@@ -209,7 +231,13 @@ final class SettingsWriteJoinsTransactionTest extends TestCase
             throw $failure;
         }
         self::assertSame(
-            ['case' => [false, false, true, true, true], 'first' => [1, true], 'next' => [1, true]],
+            [
+                'case' => [false, false, true, true, true],
+                'first' => [1, true],
+                'next' => [1, true],
+                'site' => [1, true],
+                'lost' => [null, false, null, 'winner'],
+            ],
             $outcome,
         );
     }

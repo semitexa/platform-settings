@@ -9,7 +9,6 @@ use Semitexa\Core\Attribute\SatisfiesServiceContract;
 use Semitexa\Core\Tenant\TenantContextAccess;
 use Semitexa\Core\Tenant\TenantContextStoreInterface;
 use Semitexa\Orm\Application\Service\OrmBackedStore;
-use Semitexa\Orm\Exception\ConstraintViolationException;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Orm\Query\Operator;
 use Semitexa\Orm\Repository\DomainRepository;
@@ -104,15 +103,14 @@ final class SettingsStore implements SettingsStoreInterface
         $encodedNext = json_encode($next, \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES);
         $now = (new \DateTimeImmutable())->format('Y-m-d H:i:s.u');
 
-        // Absent setting: seed it (best-effort — the first-ever write is not
-        // a contended path; the nullable-scope unique index treats NULLs as
-        // distinct, so a DB-level first-run claim is not available anyway).
+        // Absent setting: the first of those who try seeds it, whatever it expected.
         // useCache: false — this is compare-and-set. Deciding "seed it" from a value this
         // request read earlier would make the primitive answer about the past.
         if ($this->findResource($moduleKey, $key, null, useCache: false) === null) {
-            $this->setByScope($moduleKey, $key, $next, null);
+            $first = SettingFirstWrite::insert($this->orm()->getQueryAdapter(), $this->currentTenantId(), $moduleKey, $key, null, $encodedNext);
+            $this->forgetRead($moduleKey, $key, null);
 
-            return true;
+            return $first;
         }
 
         // Existing setting: atomic compare-and-set. Only one concurrent caller
@@ -215,39 +213,14 @@ final class SettingsStore implements SettingsStoreInterface
         $encoded = json_encode($value, \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES);
         $now = (new \DateTimeImmutable())->format('Y-m-d H:i:s.u');
 
-        if ($this->updateScopeValue($moduleKey, $key, $userId, $encoded, $now) > 0) {
-            $this->forgetRead($moduleKey, $key, $userId);
-
-            return;
-        }
-
-        try {
-            $userClause = $userId === null ? 'NULL' : ':user_id';
-            $this->orm()->getQueryAdapter()->execute(
-                "INSERT INTO `platform_settings`
-                    (id, tenant_id, user_id, module_key, setting_key, value, created_at, updated_at)
-                 VALUES (:id, :tenant_id, {$userClause}, :module_key, :setting_key, :value, :created_at, :updated_at)",
-                array_merge(
-                    [
-                        'id' => SettingScope::id($this->currentTenantId(), $moduleKey, $key, $userId),
-                        'tenant_id' => $this->currentTenantId(),
-                        'module_key' => $moduleKey,
-                        'setting_key' => $key,
-                        'value' => $encoded,
-                        'created_at' => $now,
-                        'updated_at' => $now,
-                    ],
-                    $userId === null ? [] : ['user_id' => $userId],
-                ),
-            );
-        } catch (ConstraintViolationException) {
-            // Lost the first-write race (PK violation): update the row. Only that: a deadlock rolled back the caller's transaction and must reach it (Fable review).
+        if ($this->updateScopeValue($moduleKey, $key, $userId, $encoded, $now) === 0
+            && !SettingFirstWrite::insert($this->orm()->getQueryAdapter(), $this->currentTenantId(), $moduleKey, $key, $userId, $encoded)) {
+            // Lost the first-write race: the row is there now.
             $this->updateScopeValue($moduleKey, $key, $userId, $encoded, $now);
         }
 
-        // Both remaining paths wrote: the fresh INSERT and the lost-race UPDATE. Anything
-        // this request read for the scope beforehand — including a cached "absent" — is
-        // now wrong.
+        // Written, one way or another: anything this request read for the scope
+        // beforehand — including a cached "absent" — is now wrong.
         $this->forgetRead($moduleKey, $key, $userId);
     }
 
@@ -371,16 +344,22 @@ final class SettingsStore implements SettingsStoreInterface
         return $resource;
     }
 
-    /** Drop one scope after a write; again on rollback or a failed commit (a read since cached the value) and, for the snapshot, on commit. */
+    /**
+     * Drop one scope after a write or a claim, and again when a transaction around it ends, whichever
+     * way: a read inside it cached what only that transaction saw.
+     */
     private function forgetRead(string $moduleKey, string $key, ?string $userId, ?string $tenantId = null): void
     {
         $tenantId ??= $this->currentTenantId();
-        $this->reads()->forget($tenantId, $moduleKey, $key, $userId);
-        // Snapshots hold the global scope only; a per-user write leaves them valid.
-        if ($userId === null) {
-            $this->snapshots?->forget($tenantId, $moduleKey);
-            $this->orm()->getTransactionManager()->afterCommit(fn () => $this->snapshots?->forget($tenantId, $moduleKey));
-        }
+        $forget = function () use ($tenantId, $moduleKey, $key, $userId): void {
+            $this->reads()->forget($tenantId, $moduleKey, $key, $userId);
+            // Snapshots hold the global scope only; a per-user write leaves them valid.
+            if ($userId === null) {
+                $this->snapshots?->forget($tenantId, $moduleKey);
+            }
+        };
+        $forget();
+        $this->orm()->getTransactionManager()->afterCommit($forget);
         $this->orm()->getTransactionManager()->afterRollback(fn () => $this->forgetRead($moduleKey, $key, $userId, $tenantId), evenIfCommitFailed: true);
     }
 
