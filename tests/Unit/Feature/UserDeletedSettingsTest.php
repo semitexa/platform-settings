@@ -29,6 +29,6 @@ final class UserDeletedSettingsTest extends TestCase
 
         $listener->handle(new UserDeleted('u1', 'acme'));
 
-        self::assertSame(['3', '4'], array_column($orm->getAdapter()->execute('SELECT id FROM platform_settings ORDER BY id')->rows, 'id'));
+        self::assertSame(['3', '4'], array_column($orm->getAdapter()->execute("SELECT id FROM platform_settings WHERE tenant_id IS NULL OR tenant_id <> '' ORDER BY id")->rows, 'id'));
     }
 }

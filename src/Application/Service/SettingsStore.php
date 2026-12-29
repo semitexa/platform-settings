@@ -107,7 +107,7 @@ final class SettingsStore implements SettingsStoreInterface
         // useCache: false — this is compare-and-set. Deciding "seed it" from a value this
         // request read earlier would make the primitive answer about the past.
         if ($this->findResource($moduleKey, $key, null, useCache: false) === null) {
-            $first = SettingFirstWrite::insert($this->orm()->getQueryAdapter(), $this->currentTenantId(), $moduleKey, $key, null, $encodedNext);
+            $first = SettingFirstWrite::insert($this->orm(), $this->currentTenantId(), $moduleKey, $key, null, $encodedNext);
             $this->forgetRead($moduleKey, $key, null);
 
             return $first;
@@ -214,7 +214,7 @@ final class SettingsStore implements SettingsStoreInterface
         $now = (new \DateTimeImmutable())->format('Y-m-d H:i:s.u');
 
         if ($this->updateScopeValue($moduleKey, $key, $userId, $encoded, $now) === 0
-            && !SettingFirstWrite::insert($this->orm()->getQueryAdapter(), $this->currentTenantId(), $moduleKey, $key, $userId, $encoded)) {
+            && !SettingFirstWrite::insert($this->orm(), $this->currentTenantId(), $moduleKey, $key, $userId, $encoded)) {
             // Lost the first-write race: the row is there now.
             $this->updateScopeValue($moduleKey, $key, $userId, $encoded, $now);
         }

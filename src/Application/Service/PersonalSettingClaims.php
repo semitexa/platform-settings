@@ -73,7 +73,7 @@ final class PersonalSettingClaims implements PersonalSettingClaimsInterface
             }
 
             return $stored === null
-                ? SettingFirstWrite::insert($this->orm()->getQueryAdapter(), $scope['tenant_id'], $moduleKey, $key, $userId, $encoded)
+                ? SettingFirstWrite::insert($this->orm(), $scope['tenant_id'], $moduleKey, $key, $userId, $encoded)
                 : $this->replace($scope, $stored, $encoded);
         } finally {
             // Lost or won, what this request read before is out of date; and once more when a transaction

@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Semitexa\Platform\Settings\Tests\Unit;
 
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Semitexa\Core\Auth\Event\UserDeleted;
 use Semitexa\Core\Environment;
 use Semitexa\Core\Support\CoroutineLocal;
 use Semitexa\Core\Tenant\DefaultTenantContextStore;
@@ -14,6 +16,7 @@ use Semitexa\Orm\Domain\Model\ConnectionConfig;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Platform\Settings\Application\Service\PersonalSettingClaims;
 use Semitexa\Platform\Settings\Application\Service\SettingsStore;
+use Semitexa\Platform\Settings\Application\Service\UserDeletedSettingsListener;
 
 /**
  * A setting written inside the caller's transaction rolls back with it
@@ -309,6 +312,137 @@ final class SettingsWriteJoinsTransactionTest extends TestCase
 
         self::assertSame(['after', 'after'], $inside, 'cached during the transaction');
         self::assertSame(['before', 'before'], [$store->get(self::$module, 'k'), $store->getAll(self::$module)['k'] ?? null], 'neither cache serves what did not commit');
+    }
+
+    /**
+     * tk-deleted-account-request-writes-settings, on two connections: the account is on its way out and not gone yet when a
+     * request of it writes, or it went already. In a transaction the writer sees the table as it was when that began, and
+     * so not that the account went.
+     */
+    #[Test]
+    #[TestWith([false, false])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function on_mysql_a_personal_setting_written_beside_the_deletion_of_its_user_is_gone(bool $inATransaction, bool $afterIt): void
+    {
+        $this->requireMysql();
+        $user = 'late-' . bin2hex(random_bytes(6));
+        $module = self::$module;
+        $stored = $failure = null;
+        $hooks = \Swoole\Runtime::getHookFlags();
+        \Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+        try {
+            \Swoole\Coroutine\run(static function () use ($user, $module, $inATransaction, $afterIt, &$stored, &$failure): void {
+                [$deleting, $writing] = [new OrmManager(), new OrmManager(connectionName: 'late-writes')];
+                $keys = static fn (): array => array_column($deleting->getAdapter()->execute('SELECT setting_key FROM platform_settings WHERE user_id = :id', ['id' => $user])->rows, 'setting_key');
+                try {
+                    [$settings, $listener] = [new SettingsStore(), new UserDeletedSettingsListener()];
+                    foreach ([[$settings, 'orm', $writing], [$settings, 'tenantContextStore', new DefaultTenantContextStore()], [$listener, 'settings', $settings], [$listener, 'orm', $deleting]] as [$service, $property, $value]) {
+                        (new \ReflectionProperty($service, $property))->setValue($service, $value);
+                    }
+                    $settings->setForUser($module, 'locale', 'uk', $user);
+                    $stored = [$keys()];
+                    [$ready, $go, $done] = [new \Swoole\Coroutine\Channel(1), new \Swoole\Coroutine\Channel(1), new \Swoole\Coroutine\Channel(1)];
+                    $request = static function () use ($settings, $user, $module, $ready, $go): void {
+                        $settings->getForUser($module, 'note', $user);
+                        $ready->push(true);
+                        $go->pop(10);
+                        $settings->setForUser($module, 'note', 'call the doctor', $user);
+                    };
+                    \Swoole\Coroutine::create(static function () use ($request, $writing, $inATransaction, $done): void {
+                        try {
+                            $inATransaction ? $writing->getTransactionManager()->run($request) : $request();
+                            $done->push(true);
+                        } catch (\Throwable $e) {
+                            $done->push($e);
+                        }
+                    });
+                    $ready->pop(10);
+                    $deleting->getTransactionManager()->run(static function () use ($listener, $user, $go, $afterIt): void {
+                        $listener->handle(new UserDeleted($user, 'default'));
+                        $afterIt || $go->push(true);
+                        \Swoole\Coroutine::sleep(0.2);
+                    });
+                    $afterIt && $go->push(true);
+                    $came = $done->pop(10);
+                    $came === true || throw ($came instanceof \Throwable ? $came : new \LogicException('The write did not end.'));
+                    $stored[] = $keys();
+                } catch (\Throwable $e) {
+                    $failure = $e;
+                } finally {
+                    $deleting->getAdapter()->execute('DELETE FROM platform_settings WHERE user_id = :id OR setting_key = :went', ['id' => $user, 'went' => 'deleted-user.' . substr(hash('sha256', $user), 0, 32)]);
+                    $deleting->shutdown();
+                    $writing->shutdown();
+                }
+            });
+        } finally {
+            \Swoole\Runtime::enableCoroutine(0);
+            \Swoole\Coroutine::set(['hook_flags' => $hooks ?: SWOOLE_HOOK_ALL]);
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+
+        self::assertSame([['locale'], []], $stored, 'before and after');
+    }
+
+    /** Two accounts that go at once: each removes from the same table and notes itself there, in a transaction. */
+    #[Test]
+    public function on_mysql_accounts_deleted_at_once_do_not_wait_for_each_other_for_ever(): void
+    {
+        $this->requireMysql();
+        $outcome = [];
+        $failure = null;
+        $hooks = \Swoole\Runtime::getHookFlags();
+        \Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+        try {
+            \Swoole\Coroutine\run(static function () use (&$outcome, &$failure): void {
+                $orm = new OrmManager();
+                $users = array_map(static fn (int $i): string => 'gone-' . $i . '-' . bin2hex(random_bytes(6)), range(0, 5));
+                $notes = array_map(static fn (string $user): string => 'deleted-user.' . substr(hash('sha256', $user), 0, 32), $users);
+                try {
+                    $listener = new UserDeletedSettingsListener();
+                    (new \ReflectionProperty($listener, 'settings'))->setValue($listener, new SettingsStore());
+                    (new \ReflectionProperty($listener, 'orm'))->setValue($listener, $orm);
+                    $group = new \Swoole\Coroutine\WaitGroup();
+                    foreach ($users as $user) {
+                        $group->add();
+                        \Swoole\Coroutine::create(static function () use ($orm, $listener, $user, $group, &$outcome): void {
+                            try {
+                                $orm->getTransactionManager()->run(static function () use ($listener, $user): void {
+                                    \Swoole\Coroutine::sleep(0.02);
+                                    $listener->handle(new UserDeleted($user, 'default'));
+                                });
+                                $outcome[] = 'gone';
+                            } catch (\Throwable $e) {
+                                $outcome[] = $e->getMessage();
+                            } finally {
+                                $group->done();
+                            }
+                        });
+                    }
+                    $group->wait();
+                    foreach ($notes as $note) {
+                        $outcome[] = count($orm->getAdapter()->execute('SELECT id FROM platform_settings WHERE setting_key = :went', ['went' => $note])->rows);
+                    }
+                } catch (\Throwable $e) {
+                    $failure = $e;
+                } finally {
+                    foreach ($notes as $note) {
+                        $orm->getAdapter()->execute('DELETE FROM platform_settings WHERE setting_key = :went', ['went' => $note]);
+                    }
+                    $orm->shutdown();
+                }
+            });
+        } finally {
+            \Swoole\Runtime::enableCoroutine(0);
+            \Swoole\Coroutine::set(['hook_flags' => $hooks ?: SWOOLE_HOOK_ALL]);
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+
+        self::assertSame([...array_fill(0, 6, 'gone'), ...array_fill(0, 6, 1)], $outcome);
     }
 
     private function requireMysql(): void
