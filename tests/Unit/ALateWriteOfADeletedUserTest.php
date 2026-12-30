@@ -135,6 +135,20 @@ final class ALateWriteOfADeletedUserTest extends TestCase
         self::assertSame([], $this->stored(), 'and that one went as well: the day begins again');
     }
 
+    /** The account went again, in another request, between the two statements that clean up after a third one. */
+    #[Test]
+    public function a_note_whose_day_begins_again_while_the_old_ones_go_stays(): void
+    {
+        $this->delete('ann');
+        $this->delete('bob');
+        $this->aDayLater();
+        $now = (new \DateTimeImmutable())->format('Y-m-d H:i:s.u');
+        $this->orm->getAdapter()->execute("CREATE TRIGGER again AFTER DELETE ON platform_settings BEGIN UPDATE platform_settings SET updated_at = '{$now}'; END");
+        $this->delete('cid');
+
+        self::assertCount(2, $this->ofNoSite(), 'the one of cid, and the one that was renewed as the first went');
+    }
+
     private function aDayLater(): void
     {
         $this->orm->getAdapter()->execute('UPDATE platform_settings SET updated_at = :at', ['at' => (new \DateTimeImmutable('-25 hours'))->format('Y-m-d H:i:s.u')]);

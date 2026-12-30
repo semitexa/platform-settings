@@ -49,13 +49,15 @@ final class DeletedUsers
      * Each row by its id. A DELETE with a condition on the user locks the whole table and the gaps between its rows, until the
      * account is gone: everybody's settings waited for it, and accounts deleted at once waited for each other (1213).
      *
+     * Asked again as the row goes: a note may have had its day begin again since it was found.
+     *
      * @param array<string, string> $values
      */
     private static function remove(OrmManager $orm, string $which, array $values, string $limit = ''): void
     {
         $db = $orm->getQueryAdapter();
         foreach ($db->execute("SELECT id FROM `platform_settings` WHERE {$which} ORDER BY id {$limit}", $values)->rows as $row) {
-            $db->execute('DELETE FROM `platform_settings` WHERE id = :id', ['id' => $row['id']]);
+            $db->execute("DELETE FROM `platform_settings` WHERE id = :id AND {$which}", ['id' => $row['id'], ...$values]);
         }
     }
 
