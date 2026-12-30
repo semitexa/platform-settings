@@ -8,6 +8,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Core\Auth\Event\UserDeleted;
+use Semitexa\Core\Support\CoroutineLocal;
 use Semitexa\Core\Tenant\DefaultTenantContextStore;
 use Semitexa\Orm\Domain\Model\ConnectionConfig;
 use Semitexa\Orm\OrmManager;
@@ -26,11 +27,21 @@ final class ALateWriteOfADeletedUserTest extends TestCase
 
     private SettingsStore $settings;
 
+    /** What the tests before this one left in the caches of the process. */
+    private mixed $registryBefore = null;
+
     protected function setUp(): void
     {
+        $this->registryBefore = (new \ReflectionProperty(CoroutineLocal::class, 'cliStore'))->getValue();
+        CoroutineLocal::resetCliStore();
         $this->orm = new OrmManager(config: new ConnectionConfig(driver: 'sqlite', sqliteMemory: true));
         $this->orm->getAdapter()->execute('CREATE TABLE platform_settings (id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT, module_key TEXT NOT NULL, setting_key TEXT NOT NULL, value TEXT NOT NULL, created_at TEXT, updated_at TEXT, updated_by TEXT)');
         $this->settings = self::store($this->orm);
+    }
+
+    protected function tearDown(): void
+    {
+        (new \ReflectionProperty(CoroutineLocal::class, 'cliStore'))->setValue(null, $this->registryBefore);
     }
 
     /** @return iterable<string, array{\Closure(SettingsStore, PersonalSettingClaims, OrmManager): void}> */
@@ -99,7 +110,7 @@ final class ALateWriteOfADeletedUserTest extends TestCase
         self::assertStringContainsString('deleted-user.', $kept);
         self::assertStringNotContainsString('ann', $kept, 'its id is not in it');
 
-        $this->orm->getAdapter()->execute('UPDATE platform_settings SET updated_at = :at', ['at' => (new \DateTimeImmutable('-25 hours'))->format('Y-m-d H:i:s.u')]);
+        $this->aDayLater();
         $this->delete('bob');
         self::assertCount(1, $this->ofNoSite(), 'the one of now');
         $this->delete('bob');
@@ -107,6 +118,26 @@ final class ALateWriteOfADeletedUserTest extends TestCase
 
         $this->settings->setForUser('os', 'note', 'a new account has the id', 'ann');
         self::assertSame(['ann: "a new account has the id"'], $this->stored());
+    }
+
+    /** Nobody else was deleted meanwhile, so nothing has removed the note. */
+    #[Test]
+    public function a_note_older_than_its_day_counts_no_more(): void
+    {
+        $this->delete('ann');
+        $this->aDayLater();
+
+        $this->settings->setForUser('os', 'note', 'a new account has the id', 'ann');
+        self::assertSame(['ann: "a new account has the id"'], $this->stored());
+
+        $this->delete('ann');
+        $this->settings->setForUser('os', 'locale', 'uk', 'ann');
+        self::assertSame([], $this->stored(), 'and that one went as well: the day begins again');
+    }
+
+    private function aDayLater(): void
+    {
+        $this->orm->getAdapter()->execute('UPDATE platform_settings SET updated_at = :at', ['at' => (new \DateTimeImmutable('-25 hours'))->format('Y-m-d H:i:s.u')]);
     }
 
     private function delete(string $user): void

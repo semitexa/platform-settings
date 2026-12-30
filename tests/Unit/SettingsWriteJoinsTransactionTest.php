@@ -386,6 +386,57 @@ final class SettingsWriteJoinsTransactionTest extends TestCase
         self::assertSame([['locale'], []], $stored, 'before and after');
     }
 
+    /** The deletion of an account may take its time: other packages remove what is theirs in the same transaction. */
+    #[Test]
+    public function on_mysql_an_account_that_goes_keeps_nobody_else_waiting(): void
+    {
+        $this->requireMysql();
+        [$leaving, $staying] = ['late-' . bin2hex(random_bytes(6)), 'stays-' . bin2hex(random_bytes(6))];
+        $module = self::$module;
+        $came = $kept = $failure = null;
+        $hooks = \Swoole\Runtime::getHookFlags();
+        \Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+        try {
+            \Swoole\Coroutine\run(static function () use ($leaving, $staying, $module, &$came, &$kept, &$failure): void {
+                [$deleting, $writing] = [new OrmManager(), new OrmManager(connectionName: 'late-writes')];
+                try {
+                    [$settings, $listener] = [new SettingsStore(), new UserDeletedSettingsListener()];
+                    foreach ([[$settings, 'orm', $writing], [$settings, 'tenantContextStore', new DefaultTenantContextStore()], [$listener, 'settings', $settings], [$listener, 'orm', $deleting]] as [$service, $property, $value]) {
+                        (new \ReflectionProperty($service, $property))->setValue($service, $value);
+                    }
+                    $settings->setForUser($module, 'locale', 'uk', $leaving);
+                    $settings->setForUser($module, 'locale', 'uk', $staying);
+                    $done = new \Swoole\Coroutine\Channel(1);
+                    $deleting->getTransactionManager()->run(static function () use ($listener, $settings, $module, $leaving, $staying, $done, &$came): void {
+                        $listener->handle(new UserDeleted($leaving, 'default'));
+                        \Swoole\Coroutine::create(static function () use ($settings, $module, $staying, $done): void {
+                            $settings->setForUser($module, 'locale', 'en', $staying);
+                            $settings->setForUser($module, 'note', 'milk', $staying);
+                            $done->push('stored before the account was gone');
+                        });
+                        $came = $done->pop(3);
+                    });
+                    $came === false && $done->pop(10);
+                    $kept = array_column($deleting->getAdapter()->execute('SELECT user_id, setting_key FROM platform_settings WHERE user_id IN (:leaving, :staying) ORDER BY setting_key', ['leaving' => $leaving, 'staying' => $staying])->rows, 'user_id', 'setting_key');
+                } catch (\Throwable $e) {
+                    $failure = $e;
+                } finally {
+                    $deleting->getAdapter()->execute('DELETE FROM platform_settings WHERE user_id IN (:leaving, :staying) OR setting_key = :went', ['leaving' => $leaving, 'staying' => $staying, 'went' => 'deleted-user.' . substr(hash('sha256', $leaving), 0, 32)]);
+                    $deleting->shutdown();
+                    $writing->shutdown();
+                }
+            });
+        } finally {
+            \Swoole\Runtime::enableCoroutine(0);
+            \Swoole\Coroutine::set(['hook_flags' => $hooks ?: SWOOLE_HOOK_ALL]);
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+
+        self::assertSame(['stored before the account was gone', ['locale' => $staying, 'note' => $staying]], [$came, $kept]);
+    }
+
     /** Two accounts that go at once: each removes from the same table and notes itself there, in a transaction. */
     #[Test]
     public function on_mysql_accounts_deleted_at_once_do_not_wait_for_each_other_for_ever(): void

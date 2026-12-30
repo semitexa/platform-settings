@@ -25,24 +25,38 @@ final class DeletedUsers
     /**
      * Removes what is stored for the user, and once more when a transaction around it is through: what was stored
      * meanwhile may not have seen yet that the account goes. Who stores after that sees it.
-     *
-     * In this order: the first statement locks the table's rows, so accounts deleted at once go one after another. One
-     * that has written before it would wait for the others while they wait for it.
      */
     public static function forget(OrmManager $orm, string $userId): void
     {
-        $remove = static function () use ($orm, $userId): void {
-            $orm->getQueryAdapter()->execute('DELETE FROM `platform_settings` WHERE user_id = :user_id', ['user_id' => $userId]);
-        };
+        $remove = static fn () => self::remove($orm, 'user_id = :user_id', ['user_id' => $userId]);
         $remove();
-        SettingFirstWrite::insert($orm, self::OF_NO_SITE, self::MODULE, self::keyOf($userId), null, 'true');
+        if (!SettingFirstWrite::insert($orm, self::OF_NO_SITE, self::MODULE, self::keyOf($userId), null, 'true')) {
+            // Deleted before, under the same id: the day begins again.
+            $orm->getQueryAdapter()->execute('UPDATE `platform_settings` SET updated_at = :now WHERE id = :id', ['now' => self::at('now'), 'id' => self::rowOf($userId)]);
+        }
         $orm->getTransactionManager()->afterCommit(static function () use ($orm, $remove): void {
             $remove();
-            $orm->getQueryAdapter()->execute(
-                'DELETE FROM `platform_settings` WHERE tenant_id = :tenant_id AND module_key = :module_key AND updated_at < :before',
-                ['tenant_id' => self::OF_NO_SITE, 'module_key' => self::MODULE, 'before' => (new \DateTimeImmutable('-1 day'))->format('Y-m-d H:i:s.u')],
+            self::remove(
+                $orm,
+                'tenant_id = :tenant_id AND module_key = :module_key AND updated_at < :before',
+                ['tenant_id' => self::OF_NO_SITE, 'module_key' => self::MODULE, 'before' => self::at('-1 day')],
+                'LIMIT 100', // the next deletion goes on
             );
         });
+    }
+
+    /**
+     * Each row by its id. A DELETE with a condition on the user locks the whole table and the gaps between its rows, until the
+     * account is gone: everybody's settings waited for it, and accounts deleted at once waited for each other (1213).
+     *
+     * @param array<string, string> $values
+     */
+    private static function remove(OrmManager $orm, string $which, array $values, string $limit = ''): void
+    {
+        $db = $orm->getQueryAdapter();
+        foreach ($db->execute("SELECT id FROM `platform_settings` WHERE {$which} ORDER BY id {$limit}", $values)->rows as $row) {
+            $db->execute('DELETE FROM `platform_settings` WHERE id = :id', ['id' => $row['id']]);
+        }
     }
 
     /** What $userId has just stored under $rowId for the first time goes again if the account did meanwhile. */
@@ -51,10 +65,16 @@ final class DeletedUsers
         // After the commit: in a transaction this would be read as it was when that began.
         $orm->getTransactionManager()->afterCommit(static function () use ($orm, $userId, $rowId): void {
             $db = $orm->getQueryAdapter();
-            if ($db->execute('SELECT id FROM `platform_settings` WHERE id = :id', ['id' => self::rowOf($userId)])->rows !== []) {
+            // A note stays longer than its day where no other account is deleted.
+            if ($db->execute('SELECT id FROM `platform_settings` WHERE id = :id AND updated_at >= :since', ['id' => self::rowOf($userId), 'since' => self::at('-1 day')])->rows !== []) {
                 $db->execute('DELETE FROM `platform_settings` WHERE id = :id', ['id' => $rowId]);
             }
         });
+    }
+
+    private static function at(string $when): string
+    {
+        return (new \DateTimeImmutable($when))->format('Y-m-d H:i:s.u');
     }
 
     private static function keyOf(string $userId): string
