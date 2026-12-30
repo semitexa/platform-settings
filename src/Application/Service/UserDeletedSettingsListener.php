@@ -15,6 +15,7 @@ use Semitexa\Platform\Settings\Domain\Contract\SettingsStoreInterface;
  * A deleted user's own settings and feature flag overrides go with the user:
  * they stayed, and an id given to a new account later would have taken them
  * over. Sync, in the deleting transaction: they go only if the user does.
+ * What a request on its way stores after that goes as well ({@see DeletedUsers}).
  */
 #[AsEventListener(event: UserDeleted::class, execution: EventExecution::Sync)]
 final class UserDeletedSettingsListener
@@ -35,9 +36,6 @@ final class UserDeletedSettingsListener
         if ($event->userId === '' || !$this->settings instanceof SettingsStore) {
             return;
         }
-        $this->orm->getQueryAdapter()->execute(
-            'DELETE FROM platform_settings WHERE user_id = :user_id',
-            ['user_id' => $event->userId],
-        );
+        DeletedUsers::forget($this->orm, $event->userId);
     }
 }

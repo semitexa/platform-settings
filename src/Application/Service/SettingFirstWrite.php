@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace Semitexa\Platform\Settings\Application\Service;
 
-use Semitexa\Orm\Adapter\DatabaseAdapterInterface;
 use Semitexa\Orm\Exception\ConstraintViolationException;
+use Semitexa\Orm\OrmManager;
 
 /**
  * The first write of a setting, performed by one of those who try it at once:
@@ -22,7 +22,7 @@ final class SettingFirstWrite
      *
      * @return bool false: somebody else was first, and the row is theirs
      */
-    public static function insert(DatabaseAdapterInterface $db, string $tenantId, string $moduleKey, string $key, ?string $userId, string $value): bool
+    public static function insert(OrmManager $orm, string $tenantId, string $moduleKey, string $key, ?string $userId, string $value): bool
     {
         $now = (new \DateTimeImmutable())->format('Y-m-d H:i:s.u');
         $row = [
@@ -36,13 +36,16 @@ final class SettingFirstWrite
         ] + ($userId === null ? [] : ['user_id' => $userId]);
 
         try {
-            $db->execute(sprintf(
+            $orm->getQueryAdapter()->execute(sprintf(
                 'INSERT INTO `platform_settings` (%s) VALUES (:%s)',
                 implode(', ', array_keys($row)),
                 implode(', :', array_keys($row)),
             ), $row);
         } catch (ConstraintViolationException) {
             return false;
+        }
+        if ($userId !== null) {
+            DeletedUsers::takeBack($orm, $userId, $row['id']);
         }
 
         return true;
